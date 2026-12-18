@@ -30,7 +30,7 @@ https://raw.githubusercontent.com/Alfolino/bandeira-elefante-arara-foundryvtt/ma
 
 ## Compatibilidade
 
-- Foundry VTT v14.
+- Foundry VTT v14, com compatibilidade verificada para a versão 14.371.
 
 ## Observação
 

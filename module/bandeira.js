@@ -79,7 +79,7 @@ const seedCreatureCompendium = async () => {
   if (!pack) return;
 
   try {
-    const response = await fetch(`systems/${BANDEIRA_ID}/data/criaturas.json`);
+    const response = await fetch(foundry.utils.getRoute(`systems/${BANDEIRA_ID}/data/criaturas.json`));
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
     const creatures = await response.json();
@@ -124,9 +124,12 @@ const seedCreatureCompendium = async () => {
     if (!documents.length) return;
 
     const wasLocked = pack.locked;
-    if (wasLocked && typeof pack.configure === "function") await pack.configure({ locked: false });
-    await Actor.createDocuments(documents, { pack: pack.collection });
-    if (wasLocked && typeof pack.configure === "function") await pack.configure({ locked: true });
+    if (wasLocked) await pack.configure({ locked: false });
+    try {
+      await CONFIG.Actor.documentClass.createDocuments(documents, { pack: pack.collection });
+    } finally {
+      if (wasLocked) await pack.configure({ locked: true });
+    }
 
   } catch (error) {
     console.warn(`${BANDEIRA_ID} | Não foi possível popular o compêndio de criaturas.`, error);
@@ -256,10 +259,100 @@ const PODERES_DETALHES = {
   ]}
 };
 
-Hooks.once("init", async function () {
-  Handlebars.registerHelper("eq", (a, b) => String(a) === String(b));
+const { ArrayField, BooleanField, NumberField, SchemaField, StringField } = foundry.data.fields;
+const textField = (initial = "") => new StringField({ required: true, initial, trim: false });
+const numberField = (initial = 0) => new NumberField({ required: true, nullable: false, initial });
+const barField = initial => new SchemaField({ value: numberField(initial), max: numberField(initial) });
+const listField = fields => new ArrayField(new SchemaField(fields));
 
-  Actors.unregisterSheet("core", ActorSheet);
+class BandeiraActorData extends foundry.abstract.TypeDataModel {
+  static defineSchema() {
+    return {
+      dano: numberField(),
+      modoEdicao: new BooleanField(),
+      resources: new SchemaField({ resistencia: barField(10), energia: barField(0) }),
+      habilidades: listField({
+        nome: textField(), nivel: numberField(1), notas: textField(),
+        categoria: new StringField({ required: false })
+      })
+    };
+  }
+}
+
+class PersonagemData extends BandeiraActorData {
+  static defineSchema() {
+    return {
+      ...super.defineSchema(),
+      idade: textField(),
+      caracteristica1: textField(),
+      caracteristica2: textField(),
+      caracteristica3: textField(),
+      historico: textField(),
+      resistenciaTemporaria: numberField(),
+      danoCritico: numberField(),
+      energia: numberField(),
+      energiaMaxima: numberField(),
+      caminhoFolego: textField(),
+      protecao: new SchemaField({
+        capacete: new BooleanField(),
+        peitoral: new BooleanField(),
+        escudo: new BooleanField(),
+        armaDefensiva: textField("desarmado"),
+        bonusExtra: numberField()
+      }),
+      pontosIniciais: numberField(20),
+      pontosGanhos: numberField(),
+      dinheiro: numberField(1000),
+      armas: listField({
+        nome: textField(), tipoHabilidade: textField(), maos: textField(),
+        alcance: textField(), dano: numberField(1), forcaBonus: new BooleanField(),
+        recarga: textField(), notas: textField()
+      }),
+      poderes: listField({
+        nome: textField(), nivel: numberField(1), grupo: textField("Personalizado"),
+        personalizado: new BooleanField({ required: false, initial: undefined }),
+        notas: textField()
+      }),
+      bens: textField()
+    };
+  }
+
+  static migrateData(source, options) {
+    if (source.pontosIniciais === undefined && source.pontosTotais !== undefined) {
+      source.pontosIniciais = source.pontosTotais;
+    }
+    return super.migrateData(source, options);
+  }
+}
+
+class CriaturaData extends BandeiraActorData {
+  static defineSchema() {
+    return {
+      ...super.defineSchema(),
+      tamanho: textField("H"),
+      movimento: numberField(3),
+      habitat: textField(),
+      numero: textField("1"),
+      descricao: textField(),
+      resistencia: numberField(10),
+      defesaPassiva: numberField(),
+      defesaAtiva: numberField(),
+      ataques: listField({
+        nome: textField(), nivel: numberField(1), dano: numberField(1),
+        alcance: textField("Corpo a corpo"), efeito: textField()
+      }),
+      especial: textField()
+    };
+  }
+}
+
+Hooks.once("init", function () {
+  CONFIG.Actor.dataModels.personagem = PersonagemData;
+  CONFIG.Actor.dataModels.criatura = CriaturaData;
+
+  const { ActorSheet } = foundry.appv1.sheets;
+  const { Dialog } = foundry.appv1.api;
+  const { DocumentSheetConfig } = foundry.applications.apps;
 
   class BandeiraPersonagemSheet extends ActorSheet {
     constructor(...args) {
@@ -412,7 +505,7 @@ Hooks.once("init", async function () {
       data.bonusDefesaAtiva = bonusDefesaAtiva;
       data.fonteDefesaAtiva = fonteDefesaAtiva;
       data.escudoAplicado = escudoAplicado;
-      data.armaDefensiva = String(armaDefensiva);
+      data.armaDefensiva = armaDefensiva === "desarmado" ? armaDefensiva : Number(armaDefensiva);
 
       data.poderes = this._asArray(system.poderes).map((poder, index) => {
         const detalhes = this._powerDetails(poder.nome);
@@ -485,6 +578,17 @@ Hooks.once("init", async function () {
       this._showActiveTab(html);
     }
 
+    async _updateObject(event, formData) {
+      const data = foundry.utils.expandObject(formData);
+      // ArrayField substitui a lista inteira. Preserve campos que a ficha não envia.
+      for (const key of ["habilidades", "armas", "poderes", "ataques"]) {
+        const rows = data.system?.[key];
+        if (!rows || Array.isArray(rows)) continue;
+        data.system[key] = this.actor.system[key].map((row, i) => ({ ...row, ...rows[i] }));
+      }
+      return super._updateObject(event, data);
+    }
+
     async _onChangeInput(event) {
       const transientSelector = [
         "[data-transient]"
@@ -541,13 +645,6 @@ Hooks.once("init", async function () {
       return String(value || "").trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase();
     }
 
-    _persistentActor() {
-      if (this.actor?.type !== "personagem") return this.actor;
-      return game.actors?.get(this.actor.token?.actorId)
-        || game.actors?.get(this.actor.id)
-        || this.actor;
-    }
-
     _weaponHandsLabel(value) {
       const text = String(value ?? "").trim();
       if (!text || text === "0") return "desarmado";
@@ -577,20 +674,8 @@ Hooks.once("init", async function () {
       return "";
     }
 
-    _resistanceBonusForAbility(name, level) {
-      const normalized = this._normalizeName(name);
-      const currentLevel = this._number(level);
-      if (normalized === "boxe") return currentLevel >= 2 ? currentLevel - 1 : 0;
-      const grantsAtMaster = ["acrobacia", "corrida", "forca fisica", "natacao", "escalada", "capoeira", "luta livre"];
-      return grantsAtMaster.includes(normalized) && currentLevel >= 3 ? 1 : 0;
-    }
-
     _permanentResistance() {
-      const bonus = this._asArray(this.actor.system.habilidades).reduce(
-        (total, habilidade) => total + this._resistanceBonusForAbility(habilidade.nome, habilidade.nivel),
-        0
-      );
-      return Math.min(15, 10 + bonus);
+      return permanentResistance(this.actor.system);
     }
 
     _skillCost(level) {
@@ -1018,7 +1103,7 @@ Hooks.once("init", async function () {
       const formula = totalModifier === 0
         ? "3d6"
         : `3d6 ${totalModifier > 0 ? "+" : "-"} ${Math.abs(totalModifier)}`;
-      const roll = await new Roll(formula).evaluate({ async: true });
+      const roll = await new Roll(formula).evaluate();
       const dice = roll.dice[0]?.results?.map(result => result.result) || [];
       const diceTotal = dice.reduce((total, value) => total + value, 0);
       const modifierLabel = totalModifier === 0 ? "" : ` ${totalModifier > 0 ? "+" : "-"} ${Math.abs(totalModifier)}`;
@@ -1134,7 +1219,7 @@ Hooks.once("init", async function () {
       const formula = rollModifier === 0
         ? "3d6"
         : `3d6 ${rollModifier > 0 ? "+" : "-"} ${Math.abs(rollModifier)}`;
-      const roll = await new Roll(formula).evaluate({ async: true });
+      const roll = await new Roll(formula).evaluate();
       const dice = roll.dice[0]?.results?.map(result => result.result) || [];
       const epicFailure = dice.length === 3 && dice.every(value => value === 1);
       const epicSuccess = dice.length === 3 && dice.every(value => value === 6);
@@ -1177,7 +1262,7 @@ Hooks.once("init", async function () {
       const skillBonus = effectiveLevel * 3;
       const totalModifier = skillBonus + modifier;
       const formula = totalModifier === 0 ? "3d6" : `3d6 ${totalModifier > 0 ? "+" : "-"} ${Math.abs(totalModifier)}`;
-      const roll = await new Roll(formula).evaluate({ async: true });
+      const roll = await new Roll(formula).evaluate();
       const dice = roll.dice[0]?.results?.map(result => result.result) || [];
       const diceTotal = dice.reduce((total, value) => total + value, 0);
       const modifierLabel = totalModifier === 0 ? "" : ` ${totalModifier > 0 ? "+" : "-"} ${Math.abs(totalModifier)}`;
@@ -1238,9 +1323,8 @@ Hooks.once("init", async function () {
     async _rollIniciativa(event) {
       event.preventDefault();
 
-      const controlledToken = canvas.tokens?.controlled?.find(token => token.actor?.id === this.actor.id);
-      const activeToken = this.actor.getActiveTokens(true, true)?.[0];
-      const token = controlledToken || activeToken;
+      const token = canvas.tokens?.controlled?.find(t => t.actor === this.actor)?.document
+        ?? this.actor.getActiveTokens(true, true)[0];
 
       if (!token) {
         return ui.notifications.warn("Coloque o personagem na cena ou selecione seu token antes de rolar iniciativa.");
@@ -1263,7 +1347,7 @@ Hooks.once("init", async function () {
           tokenId: token.id,
           sceneId: canvas.scene.id,
           actorId: this.actor.id,
-          hidden: token.document.hidden
+          hidden: token.hidden
         }]);
         combatant = created[0];
       }
@@ -1276,7 +1360,7 @@ Hooks.once("init", async function () {
         formula: modifier === 0 ? "3d6" : `3d6 ${modifier > 0 ? "+" : "-"} ${Math.abs(modifier)}`,
         updateTurn: true,
         messageOptions: {
-          flavor: `${this.actor.name} rola iniciativa${modifier ? ` com modificador ${modifier > 0 ? "+" : ""}${modifier}` : ""}.`
+          flavor: `${this._escape(this.actor.name)} rola iniciativa${modifier ? ` com modificador ${modifier > 0 ? "+" : ""}${modifier}` : ""}.`
         }
       });
 
@@ -1648,13 +1732,9 @@ Hooks.once("init", async function () {
       const powerDamage = Math.max(0, this._number(escolha.effect.dano));
       const target = powerDamage ? this._targetedToken("aplicar o dano do poder") : null;
       if (powerDamage && !target?.actor) return;
-      const persistentActor = this._persistentActor();
-      const energiaMaxima = persistentActor === this.actor
-        ? this._supernaturalEnergyMaximum()
-        : supernaturalEnergyMaximum(persistentActor.system || {});
-      const energia = Math.min(energiaMaxima, this._number(persistentActor.system.energia));
+      const energia = Math.min(this._supernaturalEnergyMaximum(), this._number(this.actor.system.energia));
       if (custo > energia) return ui.notifications.warn("Energia insuficiente para usar este poder.");
-      await persistentActor.update({ "system.energia": energia - custo });
+      await this.actor.update({ "system.energia": energia - custo });
       await this._evaluatePowerTest({
         poder,
         effect: escolha.effect,
@@ -1856,6 +1936,11 @@ Hooks.once("init", async function () {
     return 0;
   };
 
+  const permanentResistance = system => {
+    const bonus = asArrayValue(system.habilidades).reduce((total, h) => total + resistanceBonusForAbility(h), 0);
+    return Math.min(15, 10 + bonus);
+  };
+
   const supernaturalEnergyMaximum = system => {
     const habilidades = asArrayValue(system?.habilidades);
     for (const info of Object.values(CAMINHOS_SOBRENATURAIS)) {
@@ -1870,9 +1955,7 @@ Hooks.once("init", async function () {
 
   const calculateActorResources = (type, system = {}) => {
     if (type === "personagem") {
-      const habilidades = asArrayValue(system.habilidades);
-      const bonusResistencia = habilidades.reduce((total, habilidade) => total + resistanceBonusForAbility(habilidade), 0);
-      const resistenciaBase = Math.min(15, 10 + bonusResistencia);
+      const resistenciaBase = permanentResistance(system);
       const resistenciaMaxima = resistenciaBase + Math.max(0, numberValue(system.resistenciaTemporaria));
       const resistenciaAtual = Math.max(0, resistenciaMaxima - Math.max(0, numberValue(system.dano)));
       const energiaMaxima = supernaturalEnergyMaximum(system);
@@ -1914,12 +1997,11 @@ Hooks.once("init", async function () {
     return CONST.TOKEN_DISPLAY_MODES?.ALWAYS ?? 50;
   };
 
-  const desiredTokenActorLink = type => type === "personagem";
+  // O mestre também usa fichas de personagem para NPCs. Só um dono jogador
+  // torna a ficha compartilhada; cada outro token mantém seu próprio ActorDelta.
+  const desiredTokenActorLink = actor => actor.type === "personagem" && actor.hasPlayerOwner;
 
-  const setDefaultTokenResourceBars = (changes, type = "") => {
-    if (["personagem", "criatura"].includes(type)) {
-      foundry.utils.setProperty(changes, "prototypeToken.actorLink", desiredTokenActorLink(type));
-    }
+  const setDefaultTokenResourceBars = changes => {
     foundry.utils.setProperty(changes, "prototypeToken.displayName", tokenNameDisplayMode());
     foundry.utils.setProperty(changes, "prototypeToken.displayBars", tokenBarsDisplayMode());
     foundry.utils.setProperty(changes, "prototypeToken.bar1.attribute", "resources.resistencia");
@@ -1932,37 +2014,49 @@ Hooks.once("init", async function () {
     const update = {};
     setResourceChanges(update, actor.type, actor.system || {});
     if (!actor.getFlag(BANDEIRA_ID, "tokenResourcesConfigured")) {
-      setDefaultTokenResourceBars(update, actor.type);
+      setDefaultTokenResourceBars(update);
     } else {
-      if (actor.prototypeToken?.actorLink !== desiredTokenActorLink(actor.type)) foundry.utils.setProperty(update, "prototypeToken.actorLink", desiredTokenActorLink(actor.type));
       if (actor.prototypeToken?.displayName !== tokenNameDisplayMode()) foundry.utils.setProperty(update, "prototypeToken.displayName", tokenNameDisplayMode());
       if (!actor.prototypeToken?.bar1?.attribute) foundry.utils.setProperty(update, "prototypeToken.bar1.attribute", "resources.resistencia");
       if (!actor.prototypeToken?.bar2?.attribute) foundry.utils.setProperty(update, "prototypeToken.bar2.attribute", "resources.energia");
     }
+    foundry.utils.setProperty(update, "prototypeToken.actorLink", desiredTokenActorLink(actor));
     const flattened = foundry.utils.flattenObject(update);
     for (const [path, value] of Object.entries(flattened)) {
       if (foundry.utils.getProperty(actor, path) === value) delete flattened[path];
     }
     if (!Object.keys(flattened).length) return;
-    await actor.update(foundry.utils.expandObject(flattened));
+    await actor.update(foundry.utils.expandObject(flattened), { bandeiraSyncResources: true });
   };
 
-  const syncPlacedPersonagemTokens = async () => {
-    if (!game.user?.isGM) return;
-    for (const scene of game.scenes || []) {
+  const syncPlacedTokenLinks = async (onlyActor = null) => {
+    for (const scene of game.scenes) {
       const updates = [];
-      for (const token of scene.tokens || []) {
-        const baseActor = game.actors?.get(token.actorId);
-        if (baseActor?.type !== "personagem" || token.actorLink) continue;
-        updates.push({
-          _id: token.id,
-          actorLink: true,
-          name: baseActor.name
-        });
+      for (const token of scene.tokens) {
+        if (onlyActor && token.actorId !== onlyActor.id) continue;
+        const actor = token.baseActor;
+        if (!["personagem", "criatura"].includes(actor?.type)) continue;
+        const actorLink = desiredTokenActorLink(actor);
+        if (token.actorLink !== actorLink) updates.push({ _id: token.id, actorLink });
       }
       if (updates.length) await scene.updateEmbeddedDocuments("Token", updates);
     }
   };
+
+  Hooks.on("preCreateToken", token => {
+    const actor = token.baseActor;
+    if (!["personagem", "criatura"].includes(actor?.type)) return;
+    const actorLink = desiredTokenActorLink(actor);
+    if (token.actorLink !== actorLink) token.updateSource({ actorLink });
+  });
+
+  // O GM normalmente cria a ficha antes de atribuí-la ao jogador.
+  Hooks.on("updateActor", async (actor, changes) => {
+    if (!game.user.isActiveGM || actor.isToken || actor.pack || actor.type !== "personagem") return;
+    if (!Object.hasOwn(changes, "ownership")) return;
+    await syncActorResources(actor);
+    await syncPlacedTokenLinks(actor);
+  });
 
   const askDamageAmount = async (amount, actorName = "alvo") => {
     const baseDamage = Math.max(0, numberValue(amount));
@@ -2140,35 +2234,13 @@ Hooks.once("init", async function () {
 
   patchCombatInitiative();
 
-  const baseActorForTokenActor = (actor, tokenDocument = null) => {
-    if (!actor || actor.type !== "personagem") return actor;
-    return game.actors?.get(tokenDocument?.actorId)
-      || game.actors?.get(actor.id)
-      || actor;
-  };
-
   const applyDamageToActor = async (actor, amount) => {
-    actor = baseActorForTokenActor(actor);
     const damage = Math.max(0, numberValue(amount));
     if (!actor || damage <= 0) return false;
     const system = actor.system || {};
 
     if (actor.type === "personagem") {
-      const habilidades = Array.isArray(system.habilidades) ? system.habilidades : Object.values(system.habilidades || {});
-      const normalize = value => String(value || "")
-        .normalize("NFD")
-        .replace(/[\u0300-\u036f]/g, "")
-        .trim()
-        .toLocaleLowerCase();
-      const bonusResistencia = habilidades.reduce((total, habilidade) => {
-        const nome = normalize(habilidade.nome);
-        const nivel = numberValue(habilidade.nivel);
-        if (nome === "boxe") return total + (nivel >= 2 ? nivel - 1 : 0);
-        if (["forca fisica", "corrida", "natacao"].includes(nome) && nivel >= 3) return total + 1;
-        return total;
-      }, 0);
-      const resistenciaBase = Math.min(15, 10 + bonusResistencia);
-      const resistenciaMaxima = resistenciaBase + Math.max(0, numberValue(system.resistenciaTemporaria));
+      const resistenciaMaxima = calculateActorResources(actor.type, system).resistencia.max;
       const danoAtual = Math.max(0, numberValue(system.dano));
       const criticoAtual = Math.max(0, numberValue(system.danoCritico));
       const totalNormal = danoAtual + damage;
@@ -2195,100 +2267,83 @@ Hooks.once("init", async function () {
   };
 
   const activateDamageButtons = (message, html) => {
-    const root = html?.find ? html : $(html);
-    const buttons = root.find("[data-action='apply-attack-damage']");
+    const buttons = html.querySelectorAll("[data-action='apply-attack-damage']");
     if (!buttons.length) return;
 
     const applied = message.getFlag(BANDEIRA_ID, "damageApplied");
     if (applied) {
-      buttons.prop("disabled", true).text(`Dano aplicado${message.getFlag(BANDEIRA_ID, "damageAmount") !== undefined ? `: ${message.getFlag(BANDEIRA_ID, "damageAmount")}` : ""}`);
+      const amount = message.getFlag(BANDEIRA_ID, "damageAmount");
+      for (const button of buttons) {
+        button.disabled = true;
+        button.textContent = amount === undefined ? "Dano aplicado" : `Dano aplicado: ${amount}`;
+      }
       return;
     }
 
-    buttons.off("click.bandeiraDamage").on("click.bandeiraDamage", async event => {
+    const onClick = async event => {
       event.preventDefault();
       const button = event.currentTarget;
       const baseAmount = numberValue(button.dataset.amount);
       const targetUuid = button.dataset.targetUuid;
-      const document = targetUuid ? await fromUuid(targetUuid) : null;
-      const actor = baseActorForTokenActor(document?.actor || document, document);
-      if (!actor) return ui.notifications.error("Não foi possível encontrar o alvo para aplicar o dano.");
-      const amount = await askDamageAmount(baseAmount, actor.name);
+      const token = targetUuid ? await fromUuid(targetUuid) : null;
+      if (!token?.actor) return ui.notifications.error("Não foi possível encontrar o alvo para aplicar o dano.");
+      const amount = await askDamageAmount(baseAmount, token.name || token.actor.name);
       if (amount === null) return;
+
+      // Um token antigo ou vinculado manualmente pode ainda apontar para a ficha base.
+      // Releia token.actor após desvincular: o Foundry cria o ator da cópia nesse momento.
+      if (token.actorLink && !desiredTokenActorLink(token.baseActor)) {
+        if (!game.user.isGM) return ui.notifications.warn("Peça ao mestre para desvincular o token do inimigo.");
+        await token.update({ actorLink: false });
+        if (token.actorLink) return ui.notifications.error("Não foi possível desvincular o token do inimigo.");
+      }
+      const actor = token.actor;
       const appliedDamage = await applyDamageToActor(actor, amount);
       if (!appliedDamage) return;
-      await message.setFlag(BANDEIRA_ID, "damageApplied", true);
-      await message.setFlag(BANDEIRA_ID, "damageAmount", amount);
+      await message.update({
+        [`flags.${BANDEIRA_ID}.damageApplied`]: true,
+        [`flags.${BANDEIRA_ID}.damageAmount`]: amount
+      });
       button.disabled = true;
       button.textContent = `Dano aplicado: ${amount}`;
       ui.notifications.info(`${amount} ponto(s) de dano aplicado(s) em ${actor.name}.`);
-    });
+    };
+    for (const button of buttons) button.addEventListener("click", onClick);
   };
 
-  Hooks.on("renderChatMessage", activateDamageButtons);
   Hooks.on("renderChatMessageHTML", activateDamageButtons);
 
   Hooks.on("preCreateActor", actor => {
     if (!["personagem", "criatura"].includes(actor?.type)) return;
-    const changes = {
-      prototypeToken: {
-        actorLink: desiredTokenActorLink(actor.type),
-        displayName: tokenNameDisplayMode(),
-        displayBars: tokenBarsDisplayMode(),
-        bar1: { attribute: "resources.resistencia" },
-        bar2: { attribute: "resources.energia" }
-      }
-    };
-    foundry.utils.setProperty(changes, `flags.${BANDEIRA_ID}.tokenResourcesConfigured`, true);
+    const changes = { prototypeToken: { actorLink: desiredTokenActorLink(actor) } };
+    setDefaultTokenResourceBars(changes);
     setResourceChanges(changes, actor.type, actor.system || {});
     actor.updateSource(changes);
   });
 
-  Hooks.on("preUpdateActor", (actor, changes) => {
-    if (!["personagem", "criatura"].includes(actor?.type)) return;
-    const expandedChanges = foundry.utils.expandObject(foundry.utils.deepClone(changes));
-
-    // Detect token bar drag: when resources are set directly, convert back to system fields.
-    const incomingResources = expandedChanges?.system?.resources;
-    if (incomingResources) {
-      const system = actor.system || {};
-
-      // Token dragged resistencia bar → recalculate dano from new value
-      if (incomingResources.resistencia?.value !== undefined) {
-        const novoValor = numberValue(incomingResources.resistencia.value);
-        if (actor.type === "personagem") {
-          const habilidades = asArrayValue(system.habilidades);
-          const bonusResistencia = habilidades.reduce((total, h) => total + resistanceBonusForAbility(h), 0);
-          const resistenciaBase = Math.min(15, 10 + bonusResistencia);
-          const resistenciaTemporaria = Math.max(0, numberValue(system.resistenciaTemporaria));
-          const resistenciaMaxima = resistenciaBase + resistenciaTemporaria;
-          const novoDano = Math.max(0, Math.min(resistenciaMaxima, resistenciaMaxima - novoValor));
-          foundry.utils.setProperty(changes, "system.dano", novoDano);
-          // Remove the raw resource value so preUpdateActor's setResourceChanges will recompute it correctly
-          delete expandedChanges.system.resources.resistencia;
-        } else if (actor.type === "criatura") {
-          const resistenciaMaxima = Math.max(1, numberValue(system.resistencia, 10));
-          const novoDano = Math.max(0, Math.min(Math.ceil(resistenciaMaxima * 1.5), resistenciaMaxima - novoValor));
-          foundry.utils.setProperty(changes, "system.dano", novoDano);
-          delete expandedChanges.system.resources.resistencia;
-        }
+  // O HUD altera resources.*.value; a ficha altera dano e energia diretamente.
+  // Quando ambos chegam juntos, os campos da ficha são a fonte de verdade.
+  const prepareResourceUpdate = (actor, changes, syncOnly = false) => {
+    const system = foundry.utils.mergeObject(actor.system.toObject(), changes.system || {});
+    const incoming = changes.system?.resources;
+    if (!syncOnly && incoming) {
+      const { resistencia, energia } = calculateActorResources(actor.type, system);
+      if (incoming.resistencia?.value !== undefined && changes.system.dano === undefined) {
+        const limit = actor.type === "criatura" ? Math.ceil(resistencia.max * 1.5) : resistencia.max;
+        system.dano = Math.clamp(resistencia.max - numberValue(incoming.resistencia.value), 0, limit);
+        changes.system.dano = system.dano;
       }
-
-      // Token dragged energia bar → update system.energia directly
-      if (incomingResources.energia?.value !== undefined && actor.type === "personagem") {
-        const energiaMaxima = supernaturalEnergyMaximum(system);
-        const novaEnergia = Math.max(0, Math.min(energiaMaxima, numberValue(incomingResources.energia.value)));
-        foundry.utils.setProperty(changes, "system.energia", novaEnergia);
-        delete expandedChanges.system.resources.energia;
+      if (actor.type === "personagem" && incoming.energia?.value !== undefined && changes.system.energia === undefined) {
+        system.energia = Math.clamp(numberValue(incoming.energia.value), 0, energia.max);
+        changes.system.energia = system.energia;
       }
     }
+    setResourceChanges(changes, actor.type, system);
+  };
 
-    const nextSystem = foundry.utils.mergeObject(
-      foundry.utils.deepClone(actor.system || {}),
-      expandedChanges.system || {},
-      { inplace: false }
-    );
-    setResourceChanges(changes, actor.type, nextSystem);
+  Hooks.on("preUpdateActor", (actor, changes, options) => {
+    if (!["personagem", "criatura"].includes(actor?.type)) return;
+    prepareResourceUpdate(actor, changes, options?.bandeiraSyncResources);
 
     if (Object.prototype.hasOwnProperty.call(changes, "name")) {
       const nextName = String(changes.name || "").trim();
@@ -2296,91 +2351,17 @@ Hooks.once("init", async function () {
     }
   });
 
-  // For unlinked tokens (actorLink: false), bar drags update the TokenDocument's delta,
-  // not the base actor. We intercept here and convert resource changes back to system fields.
+  // No Foundry 14, alterações diretas de tokens não vinculados ficam em delta.system.
   Hooks.on("preUpdateToken", (tokenDocument, changes) => {
+    if (tokenDocument.actorLink || !changes.delta?.system?.resources) return;
     const actor = tokenDocument.actor;
-    if (!actor || !["personagem", "criatura"].includes(actor.type)) return;
-    if (tokenDocument.actorLink) return; // linked tokens are handled by preUpdateActor
-
-    const expandedChanges = foundry.utils.expandObject(foundry.utils.deepClone(changes));
-    const incomingResources = expandedChanges?.actorData?.system?.resources
-      ?? expandedChanges?.delta?.system?.resources;
-    if (!incomingResources) return;
-
-    const system = actor.system || {};
-    const resourcePath = expandedChanges?.actorData?.system?.resources
-      ? "actorData.system"
-      : "delta.system";
-
-    if (actor.type === "personagem") {
-      const baseActor = baseActorForTokenActor(actor, tokenDocument);
-      if (baseActor && baseActor !== actor) {
-        const baseSystem = baseActor.system || system;
-        const update = {};
-        if (incomingResources.resistencia?.value !== undefined) {
-          const novoValor = numberValue(incomingResources.resistencia.value);
-          const habilidades = asArrayValue(baseSystem.habilidades);
-          const bonusResistencia = habilidades.reduce((total, h) => total + resistanceBonusForAbility(h), 0);
-          const resistenciaBase = Math.min(15, 10 + bonusResistencia);
-          const resistenciaTemporaria = Math.max(0, numberValue(baseSystem.resistenciaTemporaria));
-          const resistenciaMaxima = resistenciaBase + resistenciaTemporaria;
-          const novoDano = Math.max(0, Math.min(resistenciaMaxima, resistenciaMaxima - novoValor));
-          foundry.utils.setProperty(update, "system.dano", novoDano);
-        }
-        if (incomingResources.energia?.value !== undefined) {
-          const energiaMaxima = supernaturalEnergyMaximum(baseSystem);
-          const novaEnergia = Math.max(0, Math.min(energiaMaxima, numberValue(incomingResources.energia.value)));
-          foundry.utils.setProperty(update, "system.energia", novaEnergia);
-        }
-        if (Object.keys(foundry.utils.flattenObject(update)).length) baseActor.update(update);
-        return false;
-      }
-    }
-
-    if (incomingResources.resistencia?.value !== undefined) {
-      const novoValor = numberValue(incomingResources.resistencia.value);
-      if (actor.type === "personagem") {
-        const habilidades = asArrayValue(system.habilidades);
-        const bonusResistencia = habilidades.reduce((total, h) => total + resistanceBonusForAbility(h), 0);
-        const resistenciaBase = Math.min(15, 10 + bonusResistencia);
-        const resistenciaTemporaria = Math.max(0, numberValue(system.resistenciaTemporaria));
-        const resistenciaMaxima = resistenciaBase + resistenciaTemporaria;
-        const novoDano = Math.max(0, Math.min(resistenciaMaxima, resistenciaMaxima - novoValor));
-        foundry.utils.setProperty(changes, `${resourcePath}.dano`, novoDano);
-      } else if (actor.type === "criatura") {
-        const resistenciaMaxima = Math.max(1, numberValue(system.resistencia, 10));
-        const novoDano = Math.max(0, Math.min(Math.ceil(resistenciaMaxima * 1.5), resistenciaMaxima - novoValor));
-        foundry.utils.setProperty(changes, `${resourcePath}.dano`, novoDano);
-      }
-      // Recompute the resource values so the bar stays consistent
-      const nextDano = numberValue(foundry.utils.getProperty(changes, `${resourcePath}.dano`));
-      if (actor.type === "personagem") {
-        const habilidades = asArrayValue(system.habilidades);
-        const bonusResistencia = habilidades.reduce((total, h) => total + resistanceBonusForAbility(h), 0);
-        const resistenciaBase = Math.min(15, 10 + bonusResistencia);
-        const resistenciaTemporaria = Math.max(0, numberValue(system.resistenciaTemporaria));
-        const resistenciaMaxima = resistenciaBase + resistenciaTemporaria;
-        foundry.utils.setProperty(changes, `${resourcePath}.resources.resistencia.value`, Math.max(0, resistenciaMaxima - nextDano));
-        foundry.utils.setProperty(changes, `${resourcePath}.resources.resistencia.max`, resistenciaMaxima);
-      } else if (actor.type === "criatura") {
-        const resistenciaMaxima = Math.max(1, numberValue(system.resistencia, 10));
-        foundry.utils.setProperty(changes, `${resourcePath}.resources.resistencia.value`, Math.max(0, resistenciaMaxima - nextDano));
-        foundry.utils.setProperty(changes, `${resourcePath}.resources.resistencia.max`, resistenciaMaxima);
-      }
-    }
-
-    if (incomingResources.energia?.value !== undefined && actor.type === "personagem") {
-      const energiaMaxima = supernaturalEnergyMaximum(system);
-      const novaEnergia = Math.max(0, Math.min(energiaMaxima, numberValue(incomingResources.energia.value)));
-      foundry.utils.setProperty(changes, `${resourcePath}.energia`, novaEnergia);
-      foundry.utils.setProperty(changes, `${resourcePath}.resources.energia.value`, novaEnergia);
-      foundry.utils.setProperty(changes, `${resourcePath}.resources.energia.max`, energiaMaxima);
-    }
+    if (!["personagem", "criatura"].includes(actor?.type)) return;
+    prepareResourceUpdate(actor, changes.delta);
   });
 
   Hooks.once("ready", async () => {
-    if (!game.user?.isGM) return;
+    if (!game.user?.isActiveGM) return;
+    await syncPlacedTokenLinks();
     for (const actor of game.actors || []) {
       if (!["personagem", "criatura"].includes(actor?.type)) continue;
       const actorName = String(actor.name || "").trim();
@@ -2390,16 +2371,15 @@ Hooks.once("init", async function () {
     for (const actor of game.actors || []) {
       await syncActorResources(actor);
     }
-    await syncPlacedPersonagemTokens();
     await seedCreatureCompendium();
   });
 
-  Actors.registerSheet(BANDEIRA_ID, BandeiraPersonagemSheet, {
+  DocumentSheetConfig.registerSheet(CONFIG.Actor.documentClass, BANDEIRA_ID, BandeiraPersonagemSheet, {
     types: ["personagem"],
     makeDefault: true
   });
 
-  Actors.registerSheet(BANDEIRA_ID, BandeiraCriaturaSheet, {
+  DocumentSheetConfig.registerSheet(CONFIG.Actor.documentClass, BANDEIRA_ID, BandeiraCriaturaSheet, {
     types: ["criatura"],
     makeDefault: true
   });

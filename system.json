@@ -2,7 +2,7 @@
   "id": "bandeira-elefante-arara",
   "title": "A Bandeira do Elefante e da Arara",
   "description": "Sistema não oficial para jogar A Bandeira do Elefante e da Arara no Foundry VTT.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "authors": [
     {
       "name": "Leandro Ferreira"
@@ -10,7 +10,7 @@
   ],
   "compatibility": {
     "minimum": "14",
-    "verified": "14",
+    "verified": "14.371",
     "maximum": "14"
   },
   "esmodules": [
@@ -19,7 +19,6 @@
   "styles": [
     "styles/bandeira.css"
   ],
-  "template": "template.json",
   "background": "systems/bandeira-elefante-arara/assets/bandeira-background.jpg",
   "documentTypes": {
     "Actor": {
@@ -27,7 +26,9 @@
       "criatura": {}
     }
   },
+  "initiative": "3d6",
   "primaryTokenAttribute": "resources.resistencia",
+  "secondaryTokenAttribute": "resources.energia",
   "url": "https://github.com/Alfolino/bandeira-elefante-arara-foundryvtt",
   "manifest": "https://raw.githubusercontent.com/Alfolino/bandeira-elefante-arara-foundryvtt/main/system.json",
   "download": "https://github.com/Alfolino/bandeira-elefante-arara-foundryvtt/archive/refs/heads/main.zip",
